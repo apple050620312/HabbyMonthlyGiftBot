@@ -158,3 +158,40 @@ test('failing to post buttons is reported instead of crashing', async () => {
     await execute(form, client);
     assert.match(form.texts().at(-1), /error/i);
 });
+
+const config = require('../src/config');
+const admin = new PermissionsBitField(PermissionsBitField.Flags.Administrator);
+async function runAdminCommand(overrides) {
+    const run = mock.fn(async () => {});
+    client.commands.set('codes', { execute: run });
+    await execute(fakeInteraction({ kind: 'command', commandName: 'codes', memberPermissions: admin, guildId: '1', ...overrides }), client);
+    return run.mock.callCount();
+}
+
+test('admin commands are refused when channel visibility cannot be determined', async () => {
+    assert.equal(await runAdminCommand({}), 1);
+    assert.equal(await runAdminCommand({ channel: null }), 0);
+    assert.equal(await runAdminCommand({ guild: null }), 0);
+});
+
+test('ADMIN_GUILD_IDS limits server admins to the listed servers', async (t) => {
+    t.after(() => { config.adminGuildIds = []; });
+    config.adminGuildIds = ['1'];
+    assert.equal(await runAdminCommand({ guildId: '1' }), 1);
+    assert.equal(await runAdminCommand({ guildId: '2' }), 0);
+});
+
+test('ADMIN_GUILD_IDS ignores boosts of other servers', async (t) => {
+    t.after(() => { config.adminGuildIds = []; });
+    config.adminGuildIds = ['1'];
+    const { isBooster } = require('../src/flows/claimFlow');
+    const member = { premiumSinceTimestamp: 1 };
+    assert.equal(isBooster({ guildId: '1', member }), true);
+    assert.equal(isBooster({ guildId: '2', member }), false);
+});
+
+test('player IDs with leading zeros are rejected', async () => {
+    const modal = fakeInteraction({ kind: 'modal', customId: 'idModal|', values: { playerId: '012345' } });
+    await execute(modal, client);
+    assert.match(modal.texts().at(-1), /Invalid Player ID/);
+});

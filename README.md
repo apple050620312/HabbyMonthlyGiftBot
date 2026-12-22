@@ -28,6 +28,7 @@ API_HOST=         For example Survivor.io is `mail.survivorio.com`, SOULS is `ma
 LOG_CHANNEL_ID=   Bot will send redeem logs in this channel ID
 GAME_STATUS=      Fill in the game's name so bot will display the activity
 DEVELOPER_IDS=    Comma separated list of Discord User IDs with full developer access
+ADMIN_GUILD_IDS=  (Recommended) Comma separated list of trusted server IDs. If set, only their administrators can use admin commands and only their boosters get booster perks. If empty, administrators of EVERY server the bot is in can use admin commands, including downloading the whole database.
 DB_MAX_SIZE_MB=   (Optional) Max Database Size in MB (1MB = 1,000,000 bytes). If exceeded, the oldest claim history is purged month by month (the current month is always kept). Default 100.
 ```
 

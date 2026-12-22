@@ -23,7 +23,8 @@ const MAX_CODE_LENGTH = 40;
 // 正在領取每月兌換碼的 Discord 使用者與玩家 ID，避免同時送出而重複領取
 const activeClaims = new Set();
 
-const isBooster = (interaction) => Boolean(interaction.member?.premiumSinceTimestamp);
+const isBooster = (interaction) => config.isTrustedGuild(interaction.guildId)
+    && Boolean(interaction.member?.premiumSinceTimestamp);
 
 function sendLog(client, content) {
     // 內容含使用者輸入，一律禁止提及任何人
@@ -69,7 +70,8 @@ async function handleIdSubmit(interaction) {
 
     const code = interaction.customId.slice(ID_MODAL_PREFIX.length);
     const playerId = interaction.fields.getTextInputValue('playerId').trim();
-    if (!/^\d+$/.test(playerId)) {
+    // 拒絕開頭的 0，避免同一位玩家以不同寫法繞過冷卻
+    if (!/^[1-9]\d*$/.test(playerId)) {
         return await interaction.editReply({ content: interaction.__('invalid_id', playerId) });
     }
 
@@ -226,6 +228,7 @@ module.exports = {
     ID_MODAL_PREFIX,
     CAPTCHA_PREFIX,
     MAX_CODE_LENGTH,
+    isBooster,
     presentIdModal,
     handleIdSubmit,
     presentCaptchaModal,

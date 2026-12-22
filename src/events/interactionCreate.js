@@ -9,10 +9,13 @@ const { applyLang } = require('../utils/i18n');
 const MAX_PUBLIC_VIEWERS = 100;
 
 function isExposedChannel(interaction) {
-    const everyone = interaction.guild?.roles.everyone;
-    const everyoneCanView = everyone
-        && interaction.channel?.permissionsFor(everyone)?.has(PermissionsBitField.Flags.ViewChannel);
-    return Boolean(everyoneCanView) && interaction.guild.memberCount > MAX_PUBLIC_VIEWERS;
+    if (!interaction.inGuild()) return false; // Only developers get this far in DMs
+    if (!interaction.guild || !interaction.channel) return true;
+
+    // 無法判斷頻道是否公開時，一律視為公開
+    const permissions = interaction.channel.permissionsFor(interaction.guild.roles.everyone);
+    const everyoneCanView = !permissions || permissions.has(PermissionsBitField.Flags.ViewChannel);
+    return everyoneCanView && interaction.guild.memberCount > MAX_PUBLIC_VIEWERS;
 }
 
 async function handleCommand(interaction, client) {
@@ -26,7 +29,9 @@ async function handleCommand(interaction, client) {
 
     // 指令預設僅限管理員，除非明確標示 public
     if (!command.public) {
-        if (!isDeveloper && !interaction.memberPermissions?.has(PermissionsBitField.Flags.Administrator)) {
+        const isAdmin = config.isTrustedGuild(interaction.guildId)
+            && interaction.memberPermissions?.has(PermissionsBitField.Flags.Administrator);
+        if (!isDeveloper && !isAdmin) {
             return await interaction.reply({ content: interaction.__('only_admins'), flags: MessageFlags.Ephemeral });
         }
         if (isExposedChannel(interaction)) {
