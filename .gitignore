@@ -2,7 +2,7 @@ node_modules/
 package-lock.json
 yarn.lock
 
-database.sqlite
+database.sqlite*
 codes.txt
 nitro.txt
 .env
