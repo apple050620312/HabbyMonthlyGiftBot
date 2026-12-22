@@ -1,14 +1,15 @@
-const { SlashCommandBuilder } = require('discord.js');
+const { PermissionsBitField, SlashCommandBuilder } = require('discord.js');
 const config = require('../config');
 
 module.exports = {
+    public: true,
     data: new SlashCommandBuilder()
         .setName('help')
         .setDescription('Shows available commands'),
     async execute(interaction) {
         let text = `**User Commands:**\n\`/redeem\` - Redeem a specific gift code\n\`/about\` - View bot information\n\n`;
 
-        const isAdmin = config.isDeveloper(interaction.user.id) || (interaction.member && interaction.member.permissions.has('Administrator'));
+        const isAdmin = config.isDeveloper(interaction.user.id) || interaction.memberPermissions?.has(PermissionsBitField.Flags.Administrator);
 
         if (isAdmin) {
             text += `**Admin Commands:**
@@ -22,6 +23,6 @@ module.exports = {
 \`/lookup\` - Search claim history by user or player ID
 `;
         }
-        await interaction.reply({ content: text, ephemeral: false });
+        await interaction.reply({ content: text });
     }
 };

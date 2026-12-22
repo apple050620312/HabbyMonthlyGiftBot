@@ -1,125 +1,102 @@
-const { Client, Collection, GatewayIntentBits, Partials } = require('discord.js');
+const { Client, Collection, GatewayIntentBits } = require('discord.js');
 const fs = require('fs');
 const path = require('path');
 const config = require('./config');
 const db = require('./database/db');
 const logger = require('./utils/logger');
-const { applyLang } = require('./utils/i18n');
+const { loadCommandModules } = require('./utils/commandLoader');
 const { deployCommands } = require('../deploy');
 
-const client = new Client({
-    intents: [
-        GatewayIntentBits.Guilds,
-        GatewayIntentBits.DirectMessages,
-        GatewayIntentBits.GuildMessages,
-    ],
-    partials: [Partials.Channel, Partials.Message],
-});
+const MAINTENANCE_INTERVAL = 6 * 60 * 60 * 1000;
 
+// 機器人只處理 interaction，不讀取訊息，因此只需要 Guilds
+const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 client.commands = new Collection();
-
-function loadCommands() {
-    const commandsPath = path.join(__dirname, 'commands');
-    const commandFiles = fs.readdirSync(commandsPath).filter(file => file.endsWith('.js'));
-
-    for (const file of commandFiles) {
-        const filePath = path.join(commandsPath, file);
-        const command = require(filePath);
-        if ('data' in command && 'execute' in command) {
-            client.commands.set(command.data.name, command);
-        } else {
-            logger.warn(`The command at ${filePath} is missing a required "data" or "execute" property.`);
-        }
-    }
-}
 
 function loadEvents() {
     const eventsPath = path.join(__dirname, 'events');
-    const eventFiles = fs.readdirSync(eventsPath).filter(file => file.endsWith('.js'));
-
-    for (const file of eventFiles) {
-        const filePath = path.join(eventsPath, file);
-        const event = require(filePath);
-        if (event.once) {
-            client.once(event.name, (...args) => event.execute(...args, client));
-        } else {
-            client.on(event.name, (...args) => event.execute(...args, client));
-        }
+    for (const file of fs.readdirSync(eventsPath).filter(name => name.endsWith('.js'))) {
+        const event = require(path.join(eventsPath, file));
+        client[event.once ? 'once' : 'on'](event.name, (...args) => event.execute(...args, client));
     }
 }
 
+function runMaintenance() {
+    try {
+        const expired = db.purgeExpiredCodes();
+        if (expired > 0) logger.info(`Removed ${expired} expired codes.`);
+        db.purgeOldData(config.dbMaxSizeMb);
+    } catch (error) {
+        logger.error(`Database maintenance failed: ${error.message}`);
+    }
+}
+
+async function handleUncaughtException(err) {
+    logger.error(err);
+
+    // Expired interactions and network hiccups are not worth a DM
+    if (err?.name === 'DiscordAPIError[10062]' || err?.name === 'ConnectTimeoutError') return;
+    if (!client.isReady()) return;
+
+    try {
+        const maintainer = await client.users.fetch(config.maintainerId);
+        await maintainer.send(`\`\`\`${String(err?.stack || err).slice(0, 1900)}\`\`\``);
+    } catch (error) {
+        logger.error(`Failed to DM maintainer: ${error.message}`);
+    }
+}
+
+let shuttingDown = false;
+async function shutdown() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info("Shutting down...");
+
+    // Stop receiving new events before closing the database
+    await client.destroy();
+    db.close();
+
+    logger.info("Goodbye.");
+    process.exit(0);
+}
+
 async function start() {
-    const startTime = Date.now();
-    applyLang({}); // Test for logging errors at start
-    db.init();
-    db.logStats();
-    logger.info(`Done loading codes! ${(Date.now() - startTime) / 1000}s`);
-
-    // Auto purge check (every 6 hours and on startup)
-    if (config.dbMaxSizeMb) {
-        db.purgeOldData(config.dbMaxSizeMb).catch(e => logger.error(`Initial auto-purge failed: ${e.message}`));
-        setInterval(() => {
-            db.purgeOldData(config.dbMaxSizeMb).catch(e => logger.error(`Auto-purge failed: ${e.message}`));
-        }, 6 * 60 * 60 * 1000);
-    }
-    
-    // Auto-deploy commands on startup
-    await deployCommands();
-    
-    loadCommands();
-    loadEvents();
-    
-    // DM Error reporting
-    process.on('uncaughtException', async (err) => {
-        logger.error(`Uncaught Exception: ${err.message}`);
-        console.error(err);
-
-        if (err.name === 'DiscordAPIError[10062]') return;
-        if (err.name === 'ConnectTimeoutError') return;
-
-        try {
-            // Hardcoded dev ID from original source
-            const devId = '523114942434639873'; 
-            const developer = await client.users.fetch(devId);
-            if (developer) {
-                await developer.send(`\`\`\`${err.name}\n${err.stack}\`\`\``);
-            }
-        } catch (error) {
-            logger.error(`Failed to DM developer: ${error.message}`);
-        }
-    });
-
-    if (config.token) {
-        client.login(config.token);
-    } else {
-        logger.error("No token provided in config!");
+    const missing = Object.entries({ TOKEN: config.token, CLIENT_ID: config.clientId, API_HOST: config.host })
+        .filter(([, value]) => !value)
+        .map(([name]) => name);
+    if (missing.length > 0) {
+        logger.error(`Missing required settings in .env: ${missing.join(', ')}`);
+        process.exitCode = 1;
+        return;
     }
 
-    // Graceful Shutdown Logic
-    const shutdown = async () => {
-        logger.info("Shutting down...");
-        
-        // destroy client to stop receiving new events
-        await client.destroy();
-        
-        // close database
-        db.close();
-        
-        logger.info("Goodbye.");
-        process.exit(0);
-    };
-
-    // Handle Ctrl+C and other signals
+    process.on('uncaughtException', handleUncaughtException);
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
+
+    db.init();
+    runMaintenance();
+    db.logStats();
+    setInterval(runMaintenance, MAINTENANCE_INTERVAL);
+
+    // Auto-deploy commands on startup
+    await deployCommands();
+
+    for (const command of loadCommandModules()) client.commands.set(command.data.name, command);
+    loadEvents();
+
+    try {
+        await client.login(config.token);
+    } catch (error) {
+        logger.error(`Login failed: ${error.message}`);
+        db.close();
+        process.exit(1);
+    }
 
     // Handle Console Input for 'stop' command
     process.stdin.setEncoding('utf8');
     process.stdin.on('data', (data) => {
-        const input = data.toString().trim();
-        if (input === 'stop' || input === 'exit') {
-            shutdown();
-        }
+        if (['stop', 'exit'].includes(data.trim())) shutdown();
     });
 }
 

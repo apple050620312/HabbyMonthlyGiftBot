@@ -1,8 +1,9 @@
-const moment = require('moment');
+const { inspect } = require('util');
 
 function format(level, message) {
-    const timestamp = moment().format('YYYY-MM-DD HH:mm:ss');
-    return `[${timestamp}] [${level.toUpperCase()}] ${message}`;
+    const timestamp = new Date().toLocaleString('sv-SE'); // YYYY-MM-DD HH:mm:ss（本地時間）
+    const text = typeof message === 'string' ? message : inspect(message);
+    return `[${timestamp}] [${level.toUpperCase()}] ${text}`;
 }
 
 module.exports = {

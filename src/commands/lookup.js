@@ -1,6 +1,37 @@
-const { SlashCommandBuilder } = require('discord.js');
+const {
+    ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder,
+    InteractionContextType, MessageFlags, SlashCommandBuilder,
+} = require('discord.js');
 const db = require('../database/db');
-const moment = require('moment');
+const logger = require('../utils/logger');
+
+const ITEMS_PER_PAGE = 10;
+const PAGING_TIMEOUT = 5 * 60 * 1000;
+
+function buildPage(title, rows, page) {
+    const totalPages = Math.ceil(rows.length / ITEMS_PER_PAGE);
+    const start = page * ITEMS_PER_PAGE;
+
+    const description = rows.slice(start, start + ITEMS_PER_PAGE).map((row) => {
+        const claimDate = Math.floor(new Date(row.date).getTime() / 1000);
+        return `• **Code:** \`${row.code}\`\n  **ID:** \`${row.playerid}\` • <t:${claimDate}:f> (<t:${claimDate}:R>)`;
+    }).join('\n');
+
+    const embed = new EmbedBuilder()
+        .setTitle(`${title} (Page ${page + 1}/${totalPages})`)
+        .setColor(0x0099FF)
+        .setTimestamp()
+        .setDescription(description);
+
+    const pagingButton = (id, label, disabled) => new ButtonBuilder()
+        .setCustomId(id).setLabel(label).setStyle(ButtonStyle.Primary).setDisabled(disabled);
+    const buttons = new ActionRowBuilder().addComponents(
+        pagingButton('prev', 'Previous', page === 0),
+        pagingButton('next', 'Next', page === totalPages - 1),
+    );
+
+    return { embeds: [embed], components: totalPages > 1 ? [buttons] : [] };
+}
 
 module.exports = {
     data: new SlashCommandBuilder()
@@ -22,105 +53,51 @@ module.exports = {
                     option.setName('target')
                         .setDescription('id')
                         .setRequired(true)))
-        .setDMPermission(false),
+        .setContexts(InteractionContextType.Guild),
     async execute(interaction) {
-        let rows = [];
-        let title = '';
-        
+        let rows;
+        let title;
+
         if (interaction.options.getSubcommand() === 'user') {
-            const user = interaction.options.getMember('target');
-            title = `Lookup: ${user.user.username} (${user.id})`;
+            // getUser also works for people who already left the server
+            const user = interaction.options.getUser('target');
+            title = `Lookup: ${user.username} (${user.id})`;
             rows = db.getPlayerHistory(user.id);
-        } else if (interaction.options.getSubcommand() === 'id') {
-            const playerId = interaction.options.getString('target');
+        } else {
+            const playerId = interaction.options.getString('target').trim();
             if (!/^\d+$/.test(playerId)) {
-                return await interaction.reply({ content: interaction.__('Invalid playerID \`%s\`. Please check again.', playerId), ephemeral: true });
+                return await interaction.reply({ content: interaction.__('invalid_id', playerId), flags: MessageFlags.Ephemeral });
             }
             title = `Lookup: PlayerID ${playerId}`;
             rows = db.getPlayerHistoryById(playerId);
         }
 
         if (rows.length === 0) {
-             return await interaction.reply({ content: "No records found.", ephemeral: false });
+            return await interaction.reply({ content: "No records found." });
         }
 
-        const ITEMS_PER_PAGE = 10;
-        const totalPages = Math.ceil(rows.length / ITEMS_PER_PAGE);
-        let currentPage = 0;
+        let page = 0;
+        const response = await interaction.reply(buildPage(title, rows, page));
+        if (rows.length <= ITEMS_PER_PAGE) return;
 
-        const generateEmbed = (page) => {
-            const start = page * ITEMS_PER_PAGE;
-            const currentRows = rows.slice(start, start + ITEMS_PER_PAGE);
-            
-            const { EmbedBuilder } = require('discord.js');
-            const embed = new EmbedBuilder()
-                .setTitle(`${title} (Page ${page + 1}/${totalPages})`)
-                .setColor(0x0099FF)
-                .setTimestamp();
+        const collector = response.createMessageComponentCollector({ time: PAGING_TIMEOUT });
 
-            const description = currentRows.map((row) => {
-                 const claimDate = moment(new Date(row.date)).unix();
-                 return `• **Code:** \`${row.code}\`\n  **ID:** \`${row.playerid}\` • <t:${claimDate}:f> (<t:${claimDate}:R>)`;
-            }).join('\n');
-
-            embed.setDescription(description);
-            return embed;
-        };
-
-        const generateComponents = (page) => {
-             const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
-             const row = new ActionRowBuilder();
-
-             row.addComponents(
-                 new ButtonBuilder()
-                     .setCustomId('prev')
-                     .setLabel('Previous')
-                     .setStyle(ButtonStyle.Primary)
-                     .setDisabled(page === 0),
-                 new ButtonBuilder()
-                     .setCustomId('next')
-                     .setLabel('Next')
-                     .setStyle(ButtonStyle.Primary)
-                     .setDisabled(page === totalPages - 1)
-             );
-
-             return [row];
-        };
-
-        const initialEmbed = generateEmbed(currentPage);
-        const initialComponents = generateComponents(currentPage);
-
-        const response = await interaction.reply({ 
-            embeds: [initialEmbed], 
-            components: initialComponents, 
-            ephemeral: false,
-            fetchReply: true 
+        collector.on('collect', async (i) => {
+            try {
+                if (i.user.id !== interaction.user.id) {
+                    return await i.reply({ content: 'These buttons are not for you!', flags: MessageFlags.Ephemeral });
+                }
+                page += i.customId === 'next' ? 1 : -1;
+                page = Math.min(Math.max(page, 0), Math.ceil(rows.length / ITEMS_PER_PAGE) - 1);
+                await i.update(buildPage(title, rows, page));
+            } catch (error) {
+                logger.error(error);
+            }
         });
 
-        if (totalPages <= 1) return;
-
-        const collector = response.createMessageComponentCollector({ time: 300000 }); // 5 minutes
-
-        collector.on('collect', async i => {
-            if (i.user.id !== interaction.user.id) {
-                return i.reply({ content: 'These buttons are not for you!', ephemeral: true });
-            }
-
-            if (i.customId === 'prev') {
-                currentPage = Math.max(0, currentPage - 1);
-            } else if (i.customId === 'next') {
-                currentPage = Math.min(totalPages - 1, currentPage + 1);
-            }
-
-            await i.update({
-                embeds: [generateEmbed(currentPage)],
-                components: generateComponents(currentPage)
-            });
-        });
-
+        // Remove the buttons once they stop working
         collector.on('end', () => {
-             // Optional: Disable buttons after timeout
-             // interaction.editReply({ components: [] }).catch(() => {});
+            interaction.editReply({ components: [] }).catch(() => {});
         });
     },
 };

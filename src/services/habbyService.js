@@ -1,95 +1,62 @@
-const axios = require('axios').create({ timeout: 5 * 60 * 1000 });
-const config = require('../config');
+const axios = require('axios');
 const sharp = require('sharp');
+const config = require('../config');
 const logger = require('../utils/logger');
 
+const CAPTCHA_TIMEOUT = 30 * 1000;
+// 領取逾時後無法得知伺服器端是否已成功，因此保留較長的等待時間
+const CLAIM_TIMEOUT = 5 * 60 * 1000;
+
+/** API_HOST 可以帶或不帶 http(s)://，也可以包含子路徑。 */
+function apiUrl(endpoint) {
+    if (!config.host) throw new Error('API_HOST is missing. Please check your .env file.');
+    const base = /^https?:\/\//.test(config.host) ? config.host : `https://${config.host}`;
+    return `${base.replace(/\/+$/, '')}/api/v1/${endpoint}`;
+}
+
+function logFailure(action, err) {
+    const detail = err.response
+        ? `(${err.response.status}): ${Buffer.isBuffer(err.response.data) ? err.response.data.toString() : JSON.stringify(err.response.data)}`
+        : `: ${err.message || err}`;
+    logger.error(`Error ${action} ${detail}`);
+}
+
 async function generateCaptcha() {
-    if (!config.host) {
-        logger.error("Configuration Error: config.host (HOSTNAME) is missing. Please check your .env file.");
-        return null;
-    }
     try {
-        // Handle if user put https:// or not, and handle subpaths
-        let baseUrl = config.host;
-        if (!baseUrl.startsWith('http')) {
-            baseUrl = `https://${baseUrl}`;
-        }
-        // Remove trailing slash if present to avoid double slash with /api
-        baseUrl = baseUrl.replace(/\/$/, '');
-        
-        const url = `${baseUrl}/api/v1/captcha/generate`;
-        // logger.debug(`Requesting: ${url}`); // enable for deep debug
-        
-        const res = await axios.post(url);
-        if (res.status === 200 && res.data && res.data.code === 0) {
-            return res.data.data.captchaId;
-        }
+        const { data } = await axios.post(apiUrl('captcha/generate'), undefined, { timeout: CAPTCHA_TIMEOUT });
+        if (data?.code === 0) return data.data.captchaId;
+        logger.error(`Error generating captcha: unexpected response ${JSON.stringify(data)}`);
     } catch (err) {
-        const msg = err.message || err.toString(); 
-        // If it's an axios error with a response, log that too
-        if (err.response) {
-            logger.error(`Error generating captcha (${err.response.status}): ${JSON.stringify(err.response.data)}`);
-        } else {
-            logger.error(`Error generating captcha: ${msg}`);
-            if (!err.message) console.error(err); // Fallback to raw log
-        }
+        logFailure('generating captcha', err);
     }
     return null;
 }
 
 async function getCaptchaImage(captchaId) {
-    if (!config.host) return null;
     try {
-        let baseUrl = config.host;
-        if (!baseUrl.startsWith('http')) {
-            baseUrl = `https://${baseUrl}`;
-        }
-        baseUrl = baseUrl.replace(/\/$/, '');
-        
-        const url = `${baseUrl}/api/v1/captcha/image/${captchaId}`;
-        const res = await axios.get(url, { responseType: 'arraybuffer' });
-        if (res.status === 200 && res.data) {
-            // Process buffer with sharp
-             const buffer = await sharp(res.data)
-                .flatten({ background: { r: 255, g: 255, b: 255 } })
-                .toFormat('png')
-                .toBuffer();
-            return buffer;
-        }
+        const { data } = await axios.get(apiUrl(`captcha/image/${encodeURIComponent(captchaId)}`), {
+            responseType: 'arraybuffer',
+            timeout: CAPTCHA_TIMEOUT,
+        });
+        // The original image is transparent, which is unreadable in Discord's dark mode
+        return await sharp(data).flatten({ background: '#ffffff' }).png().toBuffer();
     } catch (err) {
-        const msg = err.message || err.toString();
-        logger.error(`Error fetching captcha image: ${msg}`);
+        logFailure('fetching captcha image', err);
     }
     return null;
 }
 
-async function claimGiftCodes(playerId, giftCode, captchaId, captchaAnswer) {
-    if (!config.host) return null;
+/** 回傳 API 的完整回應 { code, msg }；請求失敗時回傳 null。 */
+async function claimGiftCodes(playerId, giftCode, captchaId, captcha) {
     try {
-        let baseUrl = config.host;
-        if (!baseUrl.startsWith('http')) {
-            baseUrl = `https://${baseUrl}`;
-        }
-        baseUrl = baseUrl.replace(/\/$/, '');
-
-        const url = `${baseUrl}/api/v1/giftcode/claim`;
-        const payload = {
-            userId: playerId,
-            giftCode: giftCode,
-            captchaId: captchaId,
-            captcha: captchaAnswer,
-        };
-        const res = await axios.post(url, payload);
-        if (res.data) {
-            return res.data; // Return full response data { code: 0, msg: '...' }
-        }
+        const { data } = await axios.post(
+            apiUrl('giftcode/claim'),
+            { userId: playerId, giftCode, captchaId, captcha },
+            { timeout: CLAIM_TIMEOUT },
+        );
+        return data || null;
     } catch (err) {
-        const msg = err.message || err.toString();
-        if (err.response) {
-             logger.error(`Error claiming gift code (${err.response.status}): ${JSON.stringify(err.response.data)}`);
-        } else {
-             logger.error(`Error claiming gift code: ${msg}`);
-        }
+        logFailure('claiming gift code', err);
     }
     return null;
 }
@@ -97,5 +64,5 @@ async function claimGiftCodes(playerId, giftCode, captchaId, captchaAnswer) {
 module.exports = {
     generateCaptcha,
     getCaptchaImage,
-    claimGiftCodes
+    claimGiftCodes,
 };

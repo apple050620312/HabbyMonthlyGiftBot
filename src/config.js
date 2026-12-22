@@ -8,7 +8,8 @@ const isDeveloper = (uid) => {
 
 module.exports = {
     isDeveloper,
-    guildId: process.env.GUILD_ID,
+    // 專案維護者：/about 的署名，以及未預期錯誤的私訊對象
+    maintainerId: '523114942434639873',
     logChannel: process.env.LOG_CHANNEL_ID,
     clientId: process.env.CLIENT_ID,
     token: process.env.TOKEN,

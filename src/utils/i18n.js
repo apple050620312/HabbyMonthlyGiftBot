@@ -1,31 +1,23 @@
-const { I18n } = require('i18n');
+const fs = require('fs');
 const path = require('path');
-const logger = require('./logger');
+const { format } = require('util');
+
+const DEFAULT_LOCALE = 'en';
+const localesPath = path.join(__dirname, '../../locales');
+
+// 啟動時載入一次；檔名對應 Discord locale 的語言部分（zh-TW → zh.json）
+const catalogs = new Map(
+    fs.readdirSync(localesPath)
+        .filter(file => file.endsWith('.json'))
+        .map(file => [path.basename(file, '.json'), JSON.parse(fs.readFileSync(path.join(localesPath, file), 'utf8'))])
+);
 
 function applyLang(target) {
-    const locale = target.locale || 'en';
-    
-    // Original logic restored
-    const i18n = new I18n({
-        register: target,
-        defaultLocale: 'en',
-        fallbacks: {
-            'en-*': 'en',
-            'es-*': 'es',
-            'pt-*': 'pt',
-            'sv-*': 'sv',
-            'zh-*': 'zh',
-        },
-        directory: path.join(__dirname, '../../locales'),
-        autoReload: false,
-        updateFiles: false,
-        syncFiles: false,
-        logDebugFn: () => {},
-        logWarnFn: () => {},
-        logErrorFn: (msg) => logger.error(msg),
-    });
+    const language = (target.locale || DEFAULT_LOCALE).split('-')[0];
+    const fallback = catalogs.get(DEFAULT_LOCALE);
+    const catalog = catalogs.get(language) || fallback;
 
-    target.setLocale(locale);
+    target.__ = (key, ...args) => format(catalog[key] ?? fallback[key] ?? key, ...args);
 }
 
 module.exports = { applyLang };

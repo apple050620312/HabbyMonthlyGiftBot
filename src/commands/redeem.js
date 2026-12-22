@@ -1,21 +1,19 @@
-const { SlashCommandBuilder } = require('discord.js');
-const db = require('../database/db');
-const { presentIdModal, presentCaptcha } = require('../events/interactionCreate');
+const { InteractionContextType, SlashCommandBuilder } = require('discord.js');
+const { MAX_CODE_LENGTH, presentIdModal } = require('../flows/claimFlow');
 
 module.exports = {
+    public: true,
     data: new SlashCommandBuilder()
         .setName('redeem')
         .setDescription('Redeem a specific gift code')
         .addStringOption(option =>
             option.setName('code')
                 .setDescription('The gift code to redeem')
+                .setMaxLength(MAX_CODE_LENGTH)
                 .setRequired(true))
-        .setDMPermission(false),
+        .setContexts(InteractionContextType.Guild),
     async execute(interaction) {
-
-        const code = interaction.options.getString('code');
-
-        const { startClaimFlow } = require('../utils/claimHelpers');
-        await startClaimFlow(interaction, code, true);
+        const code = interaction.options.getString('code').trim();
+        await presentIdModal(interaction, code);
     },
 };

@@ -1,7 +1,53 @@
-const { SlashCommandBuilder, PermissionsBitField, AttachmentBuilder } = require('discord.js');
+const { AttachmentBuilder, InteractionContextType, SlashCommandBuilder } = require('discord.js');
 const db = require('../database/db');
-const config = require('../config');
-const fs = require('fs');
+const logger = require('../utils/logger');
+
+function formatStats(rows, label) {
+    if (rows.length === 0) return `### ${label}:\n- Total : 0 codes`;
+
+    const formatLine = (name, { left, count, percent }) => `- ${name}: ${percent}% (${left} / ${count})`;
+    const currentMonth = db.getCurrentMonth();
+    return [
+        `### ${label}:`,
+        formatLine('Total ', db.sumStats(rows)),
+        ...rows.map(row => formatLine(
+            `${row.active_month === currentMonth ? 'Active' : 'Future'} (${row.active_month})`,
+            db.sumStats([row]),
+        )),
+    ].join('\n');
+}
+
+async function status(interaction, client) {
+    const before = Date.now();
+    const response = await interaction.reply({ content: interaction.__('checking'), withResponse: true });
+    const apiPing = response.resource.message.createdTimestamp - interaction.createdTimestamp;
+
+    const dbStart = Date.now();
+    const stats = db.getStats();
+    const dbPing = Date.now() - dbStart;
+
+    await interaction.editReply([
+        formatStats(stats.codes, 'Normal codes remaining'),
+        formatStats(stats.nitro, 'Nitro codes remaining'),
+        '',
+        `Real time total ${Date.now() - before}ms | API ${apiPing}ms | WS ${Math.round(client.ws.ping)}ms | DB ${dbPing}ms | DB Size ${db.getSizeMb()}MB`,
+    ].join('\n'));
+}
+
+async function backup(interaction) {
+    await interaction.deferReply();
+    try {
+        await interaction.editReply({
+            content: "Here you go :)",
+            files: [new AttachmentBuilder(db.createBackup(), { name: 'database.sqlite' })],
+        });
+    } catch (error) {
+        logger.error(error);
+        await interaction.editReply({ content: `Failed to upload the backup (${db.getSizeMb()}MB): ${error.message}` });
+    }
+}
+
+const subcommands = { status, backup };
 
 module.exports = {
     data: new SlashCommandBuilder()
@@ -17,67 +63,9 @@ module.exports = {
                 .setName('backup')
                 .setDescription('Backup a copy of the database')
         )
-        .setDMPermission(false),
-        
+        .setContexts(InteractionContextType.Guild),
+
     async execute(interaction, client) {
-        if (!config.isDeveloper(interaction.user.id) && !interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) {
-             return await interaction.reply({ content: interaction.__('only_admins'), ephemeral: true });
-        }
-
-        const subcommand = interaction.options.getSubcommand();
-
-        if (subcommand === 'status') {
-            const before = Date.now();
-            const message = await interaction.reply({ content: interaction.__('checking'), fetchReply: true });
-            const after = Date.now();
-            
-            const stats = db.getStats();
-
-            // Calculate ping
-            const apiPing = message.createdTimestamp - interaction.createdTimestamp;
-            const wsPing = Math.round(client.ws.ping);
-            const dbPing = Date.now() - after;
-
-            let dbSizeMb = '0.00';
-            try {
-                const fileStats = fs.statSync('database.sqlite');
-                dbSizeMb = (fileStats.size / 1000 / 1000).toFixed(2);
-            } catch (e) {}
-
-            let performanceString = `Real time total ${Date.now() - before}ms | API ${apiPing}ms | WS ${wsPing}ms | DB ${dbPing}ms | DB Size ${dbSizeMb}MB`;
-
-            const formatStats = (rows, label) => {
-                if (!rows || rows.length === 0) return `### ${label}:\n- Total : 0 codes`;
-                let totalLeft = 0, totalCount = 0;
-                let breakdown = [];
-                rows.forEach(r => {
-                    totalLeft += r.left;
-                    totalCount += r.count;
-                    const currentMonth = new Date().toISOString().slice(0, 7);
-                    let monthLabel;
-                    if (r.active_month === currentMonth) {
-                        monthLabel = `Active (${r.active_month})`;
-                    } else {
-                        monthLabel = `Future (${r.active_month})`;
-                    }
-                    breakdown.push(`- ${monthLabel}: ${Math.round((r.count > 0 ? r.left / r.count : 0) * 100)}% (${r.left} / ${r.count})`);
-                });
-                let pct = totalCount > 0 ? Math.round((totalLeft / totalCount) * 100) : 0;
-                return `### ${label}:\n- Total : ${pct}% (${totalLeft} / ${totalCount})\n` + breakdown.join('\n');
-            };
-
-            let content = formatStats(stats.codes, 'Normal codes remaining') + '\n';
-            content += formatStats(stats.nitro, 'Nitro codes remaining') + '\n\n';
-            content += performanceString;
-
-            await interaction.editReply(content);
-        } 
-        else if (subcommand === 'backup') {
-            await interaction.reply({ 
-                content: "Here you go :)", 
-                files: [new AttachmentBuilder('database.sqlite')], 
-                ephemeral: false 
-            });
-        }
+        await subcommands[interaction.options.getSubcommand()](interaction, client);
     },
 };

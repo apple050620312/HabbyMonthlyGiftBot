@@ -1,5 +1,5 @@
-const { SlashCommandBuilder, PermissionsBitField, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
-const config = require('../config');
+const { InteractionContextType, MessageFlags, PermissionsBitField, SlashCommandBuilder } = require('discord.js');
+const { presentMonthlyForm, presentCustomForm } = require('../flows/buttonForms');
 
 module.exports = {
     data: new SlashCommandBuilder()
@@ -27,66 +27,25 @@ module.exports = {
                         .setDescription('Optional: Message ID to edit instead of sending new')
                         .setRequired(false))
         )
-        .setDMPermission(false),
+        .setContexts(InteractionContextType.Guild),
 
     async execute(interaction) {
-        if (!config.isDeveloper(interaction.user.id) && !interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) {
-            return await interaction.reply({ content: interaction.__('only_admins'), ephemeral: true });
-        }
-
-        const subcommand = interaction.options.getSubcommand();
         const channel = interaction.options.getChannel('channel');
 
         // Check permissions in target channel
         if (!interaction.guild.members.me.permissionsIn(channel).has([PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages], true)) {
-             return await interaction.reply({ content: interaction.__('permission_error'), ephemeral: true });
+            return await interaction.reply({ content: interaction.__('permission_error'), flags: MessageFlags.Ephemeral });
         }
 
-        const { ModalBuilder, TextInputBuilder, TextInputStyle } = require('discord.js');
-
-        if (subcommand === 'monthly') {
-            const modal = new ModalBuilder()
-                .setCustomId(`btnModal-monthly-${channel.id}`)
-                .setTitle('Monthly Button Form');
-
-            const messageInput = new TextInputBuilder()
-                .setCustomId('message')
-                .setLabel('Message Content')
-                .setStyle(TextInputStyle.Paragraph)
-                .setRequired(true);
-
-            const labelInput = new TextInputBuilder()
-                .setCustomId('label')
-                .setLabel('Button Label')
-                .setStyle(TextInputStyle.Short)
-                .setRequired(true);
-
-            modal.addComponents(new ActionRowBuilder().addComponents(messageInput), new ActionRowBuilder().addComponents(labelInput));
-            
-            await interaction.showModal(modal);
-        } 
-        else if (subcommand === 'custom') {
-            const messageId = interaction.options.getString('message_id') || 'NONE';
-            
-            const modal = new ModalBuilder()
-                .setCustomId(`btnModal-custom-${channel.id}-${messageId}`)
-                .setTitle('Custom Buttons Form');
-
-            const messageInput = new TextInputBuilder()
-                .setCustomId('message')
-                .setLabel('Message Content')
-                .setStyle(TextInputStyle.Paragraph)
-                .setRequired(true);
-
-            const codesInput = new TextInputBuilder()
-                .setCustomId('codes')
-                .setLabel('Codes (comma separated)')
-                .setStyle(TextInputStyle.Paragraph)
-                .setRequired(true);
-
-            modal.addComponents(new ActionRowBuilder().addComponents(messageInput), new ActionRowBuilder().addComponents(codesInput));
-            
-            await interaction.showModal(modal);
+        if (interaction.options.getSubcommand() === 'monthly') {
+            return await presentMonthlyForm(interaction, channel.id);
         }
+
+        // Discord's "Copy ID" can yield "channelId-messageId"; only the last part is the message
+        const messageId = interaction.options.getString('message_id')?.trim().split('-').pop();
+        if (messageId && !/^\d{17,20}$/.test(messageId)) {
+            return await interaction.reply({ content: 'Invalid message ID.', flags: MessageFlags.Ephemeral });
+        }
+        await presentCustomForm(interaction, channel.id, messageId);
     },
 };

@@ -1,203 +1,229 @@
 const Database = require('better-sqlite3');
-const fs = require('fs');
 const logger = require('../utils/logger');
-const path = require('path');
+
+const CODE_TABLES = ['codes', 'nitro_codes'];
+const BYTES_PER_MB = 1000 * 1000;
 
 let db;
+// 已配給某次領取、但 API 尚未回應的兌換碼
+const reservedCodes = new Set();
 
-function init() {
-    db = new Database('database.sqlite');
+function init(file = 'database.sqlite') {
+    db = new Database(file);
+    reservedCodes.clear();
     // Enable WAL mode for better concurrency
     db.pragma('journal_mode = WAL');
 
     db.exec("CREATE TABLE IF NOT EXISTS codes (code TEXT NOT NULL UNIQUE ON CONFLICT IGNORE, used BOOL DEFAULT FALSE)");
     db.exec("CREATE TABLE IF NOT EXISTS nitro_codes (code TEXT NOT NULL UNIQUE ON CONFLICT IGNORE, used BOOL DEFAULT FALSE)");
-    db.exec("CREATE TABLE IF NOT EXISTS generic_codes (code TEXT NOT NULL UNIQUE, expired BOOL DEFAULT FALSE)");
     db.exec("CREATE TABLE IF NOT EXISTS players (discordid TEXT NOT NULL, playerid TEXT NOT NULL, code TEXT NOT NULL, date DATETIME DEFAULT CURRENT_TIMESTAMP)");
 
-    try { db.exec("ALTER TABLE codes ADD COLUMN active_month TEXT DEFAULT NULL"); } catch(e) {}
-    try { db.exec("ALTER TABLE nitro_codes ADD COLUMN active_month TEXT DEFAULT NULL"); } catch(e) {}
+    for (const table of CODE_TABLES) {
+        const columns = db.pragma(`table_info(${table})`).map(column => column.name);
+        if (!columns.includes('active_month')) {
+            db.exec(`ALTER TABLE ${table} ADD COLUMN active_month TEXT DEFAULT NULL`);
+        }
+        db.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_month ON ${table}(active_month, used)`);
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS idx_players_discordid ON players(discordid, date)");
+    db.exec("CREATE INDEX IF NOT EXISTS idx_players_playerid ON players(playerid, date)");
 
     logger.info("Database initialized and tables verified.");
 }
 
-
-
-function getStats() {
-    const currentMonth = new Date().toISOString().slice(0, 7);
-    db.prepare('DELETE FROM codes WHERE active_month < ? OR active_month IS NULL').run(currentMonth);
-    db.prepare('DELETE FROM nitro_codes WHERE active_month < ? OR active_month IS NULL').run(currentMonth);
-
-    const codes = db.prepare(`SELECT active_month, count() as count, sum(case when used=0 then 1 else 0 end) as left FROM codes GROUP BY active_month`).all();
-    const nitro = db.prepare(`SELECT active_month, count() as count, sum(case when used=0 then 1 else 0 end) as left FROM nitro_codes GROUP BY active_month`).all();
-    return { codes, nitro };
+function close() {
+    if (db) {
+        db.close();
+        db = undefined;
+        logger.info("Database connection closed.");
+    }
 }
 
-function getPlayerHistory(discordId) {
-    return db.prepare('SELECT * FROM players WHERE discordId=? ORDER BY date DESC').all(discordId);
-}
-function getPlayerHistoryById(playerId) {
-    return db.prepare('SELECT * FROM players WHERE playerId=? ORDER BY date DESC').all(playerId);
+function assertCodeTable(table) {
+    if (!CODE_TABLES.includes(table)) throw new Error("Invalid table");
 }
 
-function getLastClaim(discordId, playerId) {
-     return db.prepare('SELECT * FROM players WHERE discordId=? OR playerId=? ORDER BY date DESC LIMIT 1').get(discordId, playerId);
+const tableForType = (type) => type === 'nitro' ? 'nitro_codes' : 'codes';
+
+/** 目前的 UTC 月份（YYYY-MM），兌換碼以此決定是否生效。 */
+const getCurrentMonth = () => new Date().toISOString().slice(0, 7);
+
+// --- Codes ---
+
+// Add codes from array, returns how many were actually new
+function addCodes(codeArray, type = 'normal', activeMonth = null) {
+    const table = tableForType(type);
+    const insert = db.prepare(`INSERT INTO ${table} (code, active_month) VALUES (?, ?)`);
+
+    return db.transaction(() => {
+        let added = 0;
+        for (const code of codeArray) {
+            const trimmed = code?.trim();
+            if (trimmed) added += insert.run(trimmed, activeMonth).changes;
+        }
+        // Auto-Heal: If any of these uploaded codes were already claimed by a player in the past, instantly mark them as used!
+        db.prepare(`UPDATE ${table} SET used=TRUE WHERE used=FALSE AND code IN (SELECT code FROM players)`).run();
+        return added;
+    })();
 }
 
-function getLastPlayerId(discordId) {
-    return db.prepare('SELECT * FROM players WHERE discordId=? ORDER BY date DESC LIMIT 1').get(discordId);
+// Remove unused codes for a specific month ('active' = legacy codes without a month)
+function removeMonthCodes(type, month) {
+    return db.prepare(`DELETE FROM ${tableForType(type)} WHERE used=FALSE AND active_month IS ?`)
+        .run(month === 'active' ? null : month).changes;
 }
 
-function getUnusedCode(table = 'codes') {
-    // Valid tables: codes, nitro_codes
-    if (!['codes', 'nitro_codes'].includes(table)) throw new Error("Invalid table");
-    const currentMonth = new Date().toISOString().slice(0, 7);
-    return db.prepare(`SELECT * FROM ${table} WHERE used=FALSE AND active_month = ? ORDER BY RANDOM() LIMIT 1`).get(currentMonth);
+/** 隨機保留一組本月未使用的兌換碼；用完必須呼叫 releaseCode。沒有可用的碼時回傳 null。 */
+function reserveCode(table) {
+    assertCodeTable(table);
+    // 多取「已保留數量」筆，就一定能避開所有保留中的碼
+    const row = db.prepare(`SELECT code FROM ${table} WHERE used=FALSE AND active_month = ? ORDER BY RANDOM() LIMIT ?`)
+        .all(getCurrentMonth(), reservedCodes.size + 1)
+        .find(({ code }) => !reservedCodes.has(code));
+    if (!row) return null;
+
+    reservedCodes.add(row.code);
+    return row.code;
+}
+
+function releaseCode(code) {
+    reservedCodes.delete(code);
 }
 
 function markCodeUsed(table, code) {
-     if (!['codes', 'nitro_codes'].includes(table)) throw new Error("Invalid table");
-     return db.prepare(`UPDATE ${table} SET used=TRUE WHERE code = ?`).run(code);
+    assertCodeTable(table);
+    return db.prepare(`UPDATE ${table} SET used=TRUE WHERE code = ?`).run(code);
+}
+
+/** 刪除過期月份（以及沒有月份的舊資料）的兌換碼；領取紀錄不受影響。 */
+function purgeExpiredCodes() {
+    return CODE_TABLES.reduce((total, table) => total
+        + db.prepare(`DELETE FROM ${table} WHERE active_month < ? OR active_month IS NULL`).run(getCurrentMonth()).changes, 0);
+}
+
+function getStats() {
+    const [codes, nitro] = CODE_TABLES.map(table => db.prepare(`
+        SELECT active_month, count(*) AS count, sum(used=0) AS left
+        FROM ${table} WHERE active_month >= ? GROUP BY active_month
+    `).all(getCurrentMonth()));
+    return { codes, nitro };
+}
+
+/** 把 getStats 的各月資料加總。 */
+function sumStats(rows) {
+    const left = rows.reduce((sum, row) => sum + row.left, 0);
+    const count = rows.reduce((sum, row) => sum + row.count, 0);
+    return { left, count, percent: count > 0 ? Math.round(left / count * 100) : 0 };
+}
+
+function logStats() {
+    const stats = getStats();
+    for (const [label, rows] of [['Normal', stats.codes], ['Nitro', stats.nitro]]) {
+        const { left, count, percent } = sumStats(rows);
+        logger.info(`${label} codes remaining: ${percent}% (${left} / ${count})`);
+    }
+}
+
+// --- Claims ---
+
+function getPlayerHistory(discordId) {
+    return db.prepare('SELECT * FROM players WHERE discordid=? ORDER BY date DESC').all(discordId);
+}
+
+function getPlayerHistoryById(playerId) {
+    return db.prepare('SELECT * FROM players WHERE playerid=? ORDER BY date DESC').all(playerId);
+}
+
+function getLastClaim(discordId, playerId) {
+    return db.prepare('SELECT * FROM players WHERE discordid=? OR playerid=? ORDER BY date DESC LIMIT 1').get(discordId, playerId);
+}
+
+function getLastPlayerId(discordId) {
+    return db.prepare('SELECT * FROM players WHERE discordid=? ORDER BY date DESC LIMIT 1').get(discordId);
 }
 
 function recordClaim(discordId, playerId, code) {
     return db.prepare(`INSERT INTO players(discordid, playerid, code, date) VALUES(?, ?, ?, ?)`).run(discordId, playerId, code, Date.now());
 }
 
-
-
-// Add codes from array
-function addCodes(codeArray, type = 'normal', activeMonth = null) {
-    const table = type === 'nitro' ? 'nitro_codes' : 'codes';
-    const stmt = db.prepare(`INSERT INTO ${table} (code, active_month) VALUES (?, ?)`);
-    const insertMany = db.transaction((codes) => {
-        for (const code of codes) {
-            if (code && code.trim().length) {
-                try {
-                    stmt.run(code.trim(), activeMonth);
-                } catch (e) {}
-            }
-        }
-    });
-    insertMany(codeArray);
-
-    // Auto-Heal: If any of these uploaded codes were already claimed by a player in the past, instantly mark them as used!
-    db.prepare(`UPDATE ${table} SET used=TRUE WHERE code IN (SELECT code FROM players)`).run();
+/** 領取成功：標記兌換碼與寫入紀錄必須同時成立。 */
+function completeClaim(discordId, playerId, table, code) {
+    db.transaction(() => {
+        markCodeUsed(table, code);
+        recordClaim(discordId, playerId, code);
+    })();
 }
 
-// Remove unused codes for a specific month
-function removeMonthCodes(type, month) {
-    const table = type === 'nitro' ? 'nitro_codes' : 'codes';
-    
-    let stmt;
-    if (month === 'active') {
-        stmt = db.prepare(`DELETE FROM ${table} WHERE used=FALSE AND active_month IS NULL`);
-    } else {
-        stmt = db.prepare(`DELETE FROM ${table} WHERE used=FALSE AND active_month = ?`);
+// --- Maintenance ---
+
+const pragmaValue = (name) => db.pragma(name, { simple: true });
+const getSizeBytes = () => pragmaValue('page_count') * pragmaValue('page_size');
+const getUsedBytes = () => (pragmaValue('page_count') - pragmaValue('freelist_count')) * pragmaValue('page_size');
+const toMb = (bytes) => (bytes / BYTES_PER_MB).toFixed(2);
+
+const getSizeMb = () => toMb(getSizeBytes());
+
+/** 回傳完整的資料庫映像（包含還在 WAL、尚未寫回主檔案的資料）。 */
+const createBackup = () => db.serialize();
+
+/**
+ * 從最舊的月份開始刪除領取紀錄，直到資料庫小於目標大小。
+ * 本月紀錄是領取冷卻的依據，永遠不會刪除。
+ */
+function purgeOldData(targetSizeMb) {
+    const targetBytes = targetSizeMb * BYTES_PER_MB;
+    const result = { initialSize: getSizeMb(), finalSize: getSizeMb(), deletedMonths: [] };
+    if (getSizeBytes() <= targetBytes) return result;
+
+    const now = new Date();
+    const currentMonthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+
+    while (getUsedBytes() > targetBytes) {
+        const oldest = db.prepare('SELECT date FROM players WHERE date < ? ORDER BY date ASC LIMIT 1').get(currentMonthStart);
+        if (!oldest) {
+            logger.warn(`Database is still ${toMb(getUsedBytes())}MB after purging; only current data is left.`);
+            break;
+        }
+
+        const date = new Date(oldest.date);
+        const nextMonthStart = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1);
+        const { changes } = db.prepare('DELETE FROM players WHERE date < ?').run(nextMonthStart);
+        result.deletedMonths.push(`${date.toISOString().slice(0, 7)} (${changes} rows)`);
     }
 
-    const info = month === 'active' ? stmt.run() : stmt.run(month);
-    return info.changes;
+    // Reclaim the freed space, then flush the WAL so the file on disk really shrinks
+    db.exec('VACUUM');
+    db.pragma('wal_checkpoint(TRUNCATE)');
+
+    result.finalSize = getSizeMb();
+    logger.info(`Purged old claims: ${result.deletedMonths.join(', ') || 'none'}. Size: ${result.initialSize}MB -> ${result.finalSize}MB`);
+    return result;
 }
 
 module.exports = {
     init,
+    close,
+    getDb: () => db,
+    getCurrentMonth,
+
+    addCodes,
+    removeMonthCodes,
+    reserveCode,
+    releaseCode,
+    markCodeUsed,
+    purgeExpiredCodes,
     getStats,
+    sumStats,
+    logStats,
+
     getPlayerHistory,
     getPlayerHistoryById,
     getLastClaim,
     getLastPlayerId,
-    getUnusedCode,
-    markCodeUsed,
     recordClaim,
+    completeClaim,
 
-    addCodes,
-    removeMonthCodes,
-    getDb: () => db,
-    logStats: () => {
-        const stats = getStats();
-        let totalLeft = 0, totalCount = 0;
-        let nitroLeft = 0, nitroCount = 0;
-        
-        stats.codes.forEach(row => { totalLeft += row.left; totalCount += row.count; });
-        stats.nitro.forEach(row => { nitroLeft += row.left; nitroCount += row.count; });
-        
-        let pct = totalCount > 0 ? Math.round(totalLeft / totalCount * 100) : 0;
-        let nPct = nitroCount > 0 ? Math.round(nitroLeft / nitroCount * 100) : 0;
-        
-        logger.info(`Normal codes remaining: ${pct}% (${totalLeft} / ${totalCount})`);
-        logger.info(`Nitro codes remaining: ${nPct}% (${nitroLeft} / ${nitroCount})`);
-    },
-    purgeOldData: async (targetSizeMb) => {
-        // targetSizeMb is in Megabytes
-        const targetSizeBytes = targetSizeMb * 1000 * 1000;
-        let stats = fs.statSync('database.sqlite');
-        
-        let result = {
-            initialSize: (stats.size / 1000 / 1000).toFixed(2),
-            finalSize: 0,
-            deletedMonths: []
-        };
-
-        if (stats.size <= targetSizeBytes) {
-            result.finalSize = result.initialSize;
-            return result;
-        }
-
-        // Loop to delete oldest month
-        while (stats.size > targetSizeBytes) {
-            // Find oldest date
-            const oldest = db.prepare('SELECT date FROM players ORDER BY date ASC LIMIT 1').get();
-            if (!oldest) break; // No more data
-
-            const date = new Date(oldest.date); // or if it's stored as timestamp vs buffer? 
-            // In init we said: date DATETIME DEFAULT CURRENT_TIMESTAMP. 
-            // SQLite stores this as string "YYYY-MM-DD HH:MM:SS" usually.
-            // But verify: getPlayerHistory logic uses "moment(new Date(row.date))".
-            // So new Date() should work.
-            
-            // Delete everything for that month
-            // Example: DELETE FROM players WHERE strftime('%Y-%m', date) = '2023-01'
-            // We need to construct the query carefully to match SQLite generic date format or timestamp.
-            // Let's assume standard ISO string from CURRENT_TIMESTAMP.
-            
-            // To be safe and efficient:
-            // "DELETE FROM players WHERE date < [First of Next Month]"
-            
-            const currentMonthStart = new Date(date.getFullYear(), date.getMonth(), 1);
-            const nextMonthStart = new Date(date.getFullYear(), date.getMonth() + 1, 1);
-            
-            // SQLite date comparison works with strings if ISO8601.
-            // If stored as INTEGER (unix millis), we need numbers.
-            // The original code used "moment().unix() * 1000" in INSERT:
-            // db.run(`INSERT INTO players... VALUES(?, ?, ?, ?)`, [..., moment().unix() * 1000], ...);
-            // So it IS stored as INTEGER (milliseconds).
-            
-            const nextMonthTs = nextMonthStart.getTime();
-
-            const info = db.prepare('DELETE FROM players WHERE date < ?').run(nextMonthTs);
-            
-            if (info.changes === 0) {
-                 // Should not happen if we found 'oldest', but safety break
-                 break;
-            }
-
-            // VACUUM to reclaim space and update file size
-            db.exec('VACUUM');
-            
-            stats = fs.statSync('database.sqlite');
-            result.deletedMonths.push(`${date.getFullYear()}-${date.getMonth()+1} (${info.changes} rows)`);
-            
-            logger.info(`Purged data before ${nextMonthStart.toISOString()}. New size: ${stats.size}`);
-        }
-        
-        result.finalSize = (stats.size / 1000 / 1000).toFixed(2);
-        return result;
-    },
-    close: () => {
-        if (db) {
-            db.close();
-            logger.info("Database connection closed.");
-        }
-    }
+    getSizeMb,
+    createBackup,
+    purgeOldData,
 };

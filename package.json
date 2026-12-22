@@ -1,27 +1,25 @@
 {
   "name": "habby_monthly_gift_bot",
-  "version": "2.0",
-  "description": "",
+  "version": "2.1.0",
+  "description": "Discord bot that hands out monthly gift codes for Habby games",
   "keywords": [],
   "author": "Reformed",
-  "main": "bot.js",
-  "scripts": {
-    "start": "node deploy.js && node index.js",
-    "watch": "npm-watch"
+  "private": true,
+  "main": "index.js",
+  "engines": {
+    "node": ">=20.9.0"
   },
-  "watch": {
-    "start": "*.js"
+  "scripts": {
+    "start": "node index.js",
+    "deploy": "node deploy.js",
+    "watch": "node --watch index.js",
+    "test": "node --test"
   },
   "dependencies": {
-    "axios": "^0.27.2",
-    "better-sqlite3": "^8.3.0",
-    "discord.js": "^14.3.0",
+    "axios": "^1.22.0",
+    "better-sqlite3": "^12.0.0",
+    "discord.js": "^14.28.0",
     "dotenv": "^16.0.2",
-    "i18n": "^0.15.1",
-    "moment": "^2.29.4",
-    "sharp": "^0.31.0",
-
-    "@discordjs/rest": "^1.1.0"
-  },
-  "devDependencies": {}
+    "sharp": "^0.35.0"
+  }
 }
