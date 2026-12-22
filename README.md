@@ -43,7 +43,6 @@ Slash commands are registered automatically on startup. Use `npm run deploy` to 
 ## Development
 ```
 npm run watch   # restart on file changes
-npm test        # run the test suite
 ```
 
 ## Command Reference
